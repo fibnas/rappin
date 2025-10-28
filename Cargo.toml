@@ -2,6 +2,13 @@
 name = "bars"
 version = "0.1.0"
 edition = "2021"
+description = "Bars is a terminal-native writing assistant for lyrical drafting. It pairs a minimal editor with rhyme suggestions, stanza planning, and metrical feedback so you can keep the flow going without leaving the keyboard."
+license = "MIT"
+repository = "https://github.com/fibnas/bars"
+categories = ["command-line-utilities"]
+keywords = ["editor", "tui"]
+readme = "README.md"
+exclude = ["target/", "entries.json", "screenshots/"]
 
 [dependencies]
 crossterm = "0.27"

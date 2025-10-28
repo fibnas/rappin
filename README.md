@@ -17,7 +17,7 @@ Bars is a terminal-native writing assistant for lyrical drafting. It pairs a min
 ## Getting Started
 ```bash
 git clone <repo-url>
-cd bars
+cd rappin
 cargo run
 ```
 

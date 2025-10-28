@@ -58,24 +58,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
-name = "bars"
-version = "0.1.0"
-dependencies = [
- "crossterm 0.27.0",
- "dirs",
- "futures",
- "once_cell",
- "phf",
- "ratatui",
- "regex",
- "reqwest",
- "rusty_audio",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1453,6 +1435,24 @@ name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+
+[[package]]
+name = "rappin"
+version = "0.1.0"
+dependencies = [
+ "crossterm 0.27.0",
+ "dirs",
+ "futures",
+ "once_cell",
+ "phf",
+ "ratatui",
+ "regex",
+ "reqwest",
+ "rusty_audio",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "ratatui"

@@ -52,7 +52,7 @@ static SCHEMES: Lazy<HashMap<&'static str, (&'static str, usize)>> = Lazy::new(|
         "abab" => ("ABAB (Alternate)", 4),
         "sonnet" => ("Shakespearean Sonnet (ABAB CDCD EFEF GG)", 14),
         "haiku" => ("Haiku (5-7-5)", 3),
-        "rap16" => ("Rap Verse (16 bars)", 16),
+        "rap16" => ("Rap Verse (16 rappin)", 16),
         "villanelle" => ("Villanelle (refrains)", 19),
     };
     map.entries().map(|(&k, &v)| (k, v)).collect()
@@ -61,7 +61,7 @@ static SCHEMES: Lazy<HashMap<&'static str, (&'static str, usize)>> = Lazy::new(|
 static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
-        .user_agent("bars/0.1.0")
+        .user_agent("rappin/0.1.0")
         .build()
         .expect("failed to build HTTP client")
 });

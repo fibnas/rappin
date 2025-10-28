@@ -147,7 +147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Metronome task
     let metro_tx = tx.clone();
     tokio::spawn(async move {
-        let mut bpm: Option<u64> = None;
+        let bpm: Option<u64> = None;
         loop {
             if let Some(b) = bpm {
                 tokio::time::sleep(Duration::from_millis(60_000 / b)).await;

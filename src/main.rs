@@ -1,6 +1,6 @@
 // src/main.rs
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -22,6 +22,7 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -85,6 +86,8 @@ struct Poem {
 struct App {
     input: String,
     poem: Poem,
+    current_path: Option<PathBuf>,
+    dirty: bool,
     suggestions: Vec<String>,
     stanza_preview: Vec<String>,
     meter: Vec<usize>,
@@ -92,6 +95,9 @@ struct App {
     audio: Audio,
     bpm: Option<u64>,
     tx: mpsc::UnboundedSender<Task>,
+    dialog: Option<Dialog>,
+    pending_exit: bool,
+    should_quit: bool,
 }
 
 impl Default for App {
@@ -100,6 +106,8 @@ impl Default for App {
         Self {
             input: String::new(),
             poem: Poem::default(),
+            current_path: None,
+            dirty: false,
             suggestions: Vec::new(),
             stanza_preview: Vec::new(),
             meter: Vec::new(),
@@ -107,6 +115,9 @@ impl Default for App {
             audio: Audio::new(),
             bpm: None,
             tx,
+            dialog: None,
+            pending_exit: false,
+            should_quit: false,
         }
     }
 }
@@ -118,6 +129,38 @@ enum Task {
     FetchRhymes(String),
     SuggestStanza(usize),
     ApiStanzaProposal(String),
+}
+
+#[derive(Clone, Copy)]
+enum FilePromptAction {
+    Open,
+    SaveAs,
+}
+
+impl FilePromptAction {
+    fn title(self) -> &'static str {
+        match self {
+            FilePromptAction::Open => "Open File Path",
+            FilePromptAction::SaveAs => "Save As Path",
+        }
+    }
+}
+
+enum PendingAction {
+    New,
+    Open(PathBuf),
+}
+
+enum Dialog {
+    FilePrompt {
+        action: FilePromptAction,
+        buffer: String,
+        message: String,
+    },
+    ConfirmDiscard {
+        action: PendingAction,
+        message: String,
+    },
 }
 
 // ---------------------------------------------------------------------
@@ -171,15 +214,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if crossterm::event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Esc => break,
-                        KeyCode::Enter => handle_enter(&mut app).await,
-                        KeyCode::Char(c) => handle_char(c, &mut app),
-                        KeyCode::Backspace => handle_backspace(&mut app),
-                        _ => {}
+                    if handle_control_shortcut(&key, &mut app) {
+                        // handled by shortcut
+                    } else {
+                        match key.code {
+                            KeyCode::Esc => handle_escape(&mut app),
+                            KeyCode::Enter => handle_enter(&mut app).await,
+                            KeyCode::Char(c) => handle_char(c, &mut app),
+                            KeyCode::Backspace => handle_backspace(&mut app),
+                            _ => {}
+                        }
                     }
                 }
             }
+        }
+
+        if app.should_quit {
+            break;
         }
 
         // Process async results
@@ -218,25 +269,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 // 7. UI
 // ---------------------------------------------------------------------
 fn ui(f: &mut ratatui::Frame, app: &App) {
-    let chunks = Layout::default()
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
+        .split(f.area());
+
+    let file_name = app
+        .current_path
+        .as_ref()
+        .map(|p| format_path(p))
+        .unwrap_or_else(|| "Untitled".to_string());
+    let mut current_spans = vec![
+        Span::raw("Current: "),
+        Span::styled(file_name, Style::default().fg(Color::Cyan)),
+    ];
+    if app.dirty {
+        current_spans.push(Span::styled(" *", Style::default().fg(Color::Yellow)));
+    }
+
+    let menu_lines = vec![
+        Line::from(vec![
+            Span::styled("File", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("  New (Ctrl+N)  Open (Ctrl+O)  Save (Ctrl+S)  Save As (Ctrl+Shift+S)"),
+        ]),
+        Line::from(current_spans),
+    ];
+    let menu =
+        Paragraph::new(menu_lines).block(Block::default().borders(Borders::BOTTOM).title("Menu"));
+    f.render_widget(menu, layout[0]);
+
+    let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(f.area());
+        .split(layout[1]);
 
     // Left side
     let left = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Length(3)])
-        .split(chunks[0]);
+        .split(body[0]);
 
     let poem_text = app.poem.lines.join("\n");
     let editor = Paragraph::new(poem_text)
         .block(Block::default().title("Poem Editor").borders(Borders::ALL))
         .wrap(Wrap::default());
 
-    let input = Paragraph::new(app.input.as_str())
-        .block(Block::default().title("Input").borders(Borders::ALL))
-        .style(Style::default().fg(Color::Yellow));
+    let (input_title, input_value, input_color) = match &app.dialog {
+        Some(Dialog::FilePrompt { action, buffer, .. }) => {
+            (action.title().to_string(), buffer.clone(), Color::Cyan)
+        }
+        _ => ("Input".to_string(), app.input.clone(), Color::Yellow),
+    };
+    let input = Paragraph::new(input_value)
+        .block(Block::default().title(input_title).borders(Borders::ALL))
+        .style(Style::default().fg(input_color));
 
     f.render_widget(editor, left[0]);
     f.render_widget(input, left[1]);
@@ -249,7 +335,7 @@ fn ui(f: &mut ratatui::Frame, app: &App) {
             Constraint::Percentage(33),
             Constraint::Percentage(34),
         ])
-        .split(chunks[1]);
+        .split(body[1]);
 
     // Rhymes
     let rhyme_items: Vec<ListItem> = app
@@ -288,7 +374,18 @@ fn ui(f: &mut ratatui::Frame, app: &App) {
     );
 
     // Preview / status
-    let preview_text = if !app.stanza_preview.is_empty() {
+    let dialog_message = match &app.dialog {
+        Some(Dialog::FilePrompt { message, .. }) => Some(message.clone()),
+        Some(Dialog::ConfirmDiscard { message, .. }) => Some(message.clone()),
+        None => None,
+    };
+    let preview_text = if let Some(message) = dialog_message {
+        if app.status.is_empty() {
+            message
+        } else {
+            format!("{}\n{}", message, app.status)
+        }
+    } else if !app.stanza_preview.is_empty() {
         app.stanza_preview.join("\n")
     } else {
         app.status.clone()
@@ -309,15 +406,93 @@ fn ui(f: &mut ratatui::Frame, app: &App) {
 // ---------------------------------------------------------------------
 // 8. Input handling
 // ---------------------------------------------------------------------
+fn handle_control_shortcut(key: &KeyEvent, app: &mut App) -> bool {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return false;
+    }
+
+    if matches!(app.dialog, Some(Dialog::FilePrompt { .. })) {
+        return false;
+    }
+
+    if let KeyCode::Char(c) = key.code {
+        match c.to_ascii_lowercase() {
+            's' => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    request_save_as(app);
+                } else {
+                    request_save(app);
+                }
+                true
+            }
+            'o' => {
+                request_open_prompt(app);
+                true
+            }
+            'n' => {
+                request_new(app);
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+fn handle_escape(app: &mut App) {
+    if let Some(_) = app.dialog.take() {
+        app.status = "Action cancelled.".to_string();
+        app.pending_exit = false;
+        return;
+    }
+
+    if app.pending_exit || !app.dirty {
+        app.should_quit = true;
+        return;
+    }
+
+    app.pending_exit = true;
+    app.status = "Unsaved changes. Press Esc again to quit without saving.".to_string();
+}
+
 fn handle_char(c: char, app: &mut App) {
+    if let Some(Dialog::FilePrompt { buffer, .. }) = app.dialog.as_mut() {
+        buffer.push(c);
+        return;
+    }
+
+    app.pending_exit = false;
     app.input.push(c);
 }
 
 fn handle_backspace(app: &mut App) {
+    if let Some(Dialog::FilePrompt { buffer, .. }) = app.dialog.as_mut() {
+        buffer.pop();
+        return;
+    }
+
+    app.pending_exit = false;
     app.input.pop();
 }
 
 async fn handle_enter(app: &mut App) {
+    if let Some(dialog) = app.dialog.take() {
+        match dialog {
+            Dialog::FilePrompt {
+                action,
+                buffer,
+                message,
+            } => {
+                submit_file_prompt(app, action, buffer, message);
+            }
+            Dialog::ConfirmDiscard { action, .. } => {
+                perform_pending_action(app, action);
+            }
+        }
+        return;
+    }
+
     if app.input.starts_with('/') {
         execute_command(app).await;
         app.input.clear();
@@ -331,10 +506,12 @@ async fn handle_enter(app: &mut App) {
     // Commit line
     app.poem.lines.push(app.input.clone());
     app.meter.push(count_syllables(&app.input));
+    app.dirty = true;
+    app.pending_exit = false;
     let last_word = extract_last_word(&app.input);
     let _ = app.tx.send(Task::FetchRhymes(last_word));
     app.input.clear();
-    if let Err(err) = save_poem(&app.poem) {
+    if let Err(err) = save_history(&app.poem) {
         app.status = format!("Could not save poem: {}", err);
     }
 }
@@ -401,7 +578,212 @@ async fn execute_command(app: &mut App) {
 }
 
 // ---------------------------------------------------------------------
-// 9. Rhyme engine
+// 9. File operations & dialogs
+// ---------------------------------------------------------------------
+fn request_new(app: &mut App) {
+    app.pending_exit = false;
+    if app.dirty {
+        app.dialog = Some(Dialog::ConfirmDiscard {
+            action: PendingAction::New,
+            message: "Discard unsaved changes and start a new poem? Press Enter to confirm or Esc to cancel."
+                .to_string(),
+        });
+        app.status = "Confirm new poem creation.".to_string();
+    } else {
+        perform_new(app);
+    }
+}
+
+fn perform_new(app: &mut App) {
+    app.poem = Poem::default();
+    app.input.clear();
+    app.meter.clear();
+    app.suggestions.clear();
+    app.stanza_preview.clear();
+    app.current_path = None;
+    app.dirty = false;
+    app.pending_exit = false;
+    app.status = "Started a new poem.".to_string();
+}
+
+fn request_open_prompt(app: &mut App) {
+    app.dialog = Some(Dialog::FilePrompt {
+        action: FilePromptAction::Open,
+        buffer: String::new(),
+        message: "Enter a file path to open (press Enter to confirm or Esc to cancel).".to_string(),
+    });
+    app.status = "Opening file: provide a path.".to_string();
+    app.pending_exit = false;
+}
+
+fn request_save(app: &mut App) {
+    if app.current_path.is_none() {
+        request_save_as(app);
+        return;
+    }
+
+    let path = app.current_path.clone().unwrap();
+    match write_poem_to_path(&app.poem, &path) {
+        Ok(()) => {
+            app.dirty = false;
+            app.pending_exit = false;
+            app.status = format!("Saved {}", format_path(&path));
+        }
+        Err(err) => {
+            app.status = format!("Failed to save {}: {}", format_path(&path), err);
+        }
+    }
+}
+
+fn request_save_as(app: &mut App) {
+    let buffer = app
+        .current_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    app.dialog = Some(Dialog::FilePrompt {
+        action: FilePromptAction::SaveAs,
+        buffer,
+        message: "Enter a file path to save the poem (press Enter to confirm or Esc to cancel)."
+            .to_string(),
+    });
+    app.status = "Save As: provide a destination path.".to_string();
+    app.pending_exit = false;
+}
+
+fn submit_file_prompt(app: &mut App, action: FilePromptAction, buffer: String, message: String) {
+    let trimmed = buffer.trim();
+    if trimmed.is_empty() {
+        app.status = "Please provide a file path.".to_string();
+        app.dialog = Some(Dialog::FilePrompt {
+            action,
+            buffer,
+            message,
+        });
+        return;
+    }
+
+    let path = PathBuf::from(trimmed);
+    match action {
+        FilePromptAction::Open => {
+            if app.dirty {
+                app.dialog = Some(Dialog::ConfirmDiscard {
+                    action: PendingAction::Open(path),
+                    message: format!(
+                        "Open {} and discard unsaved changes? Press Enter to confirm or Esc to cancel.",
+                        format_path(trimmed)
+                    ),
+                });
+                app.status = "Confirm opening file to discard changes.".to_string();
+                app.pending_exit = false;
+            } else {
+                match load_poem(app, path.clone()) {
+                    Ok(()) => app.status = format!("Opened {}", format_path(&path)),
+                    Err(err) => {
+                        app.status = format!("Failed to open {}: {}", format_path(&path), err);
+                        app.dialog = Some(Dialog::FilePrompt {
+                            action,
+                            buffer,
+                            message,
+                        });
+                        app.pending_exit = false;
+                        return;
+                    }
+                }
+            }
+        }
+        FilePromptAction::SaveAs => match write_poem_to_path(&app.poem, &path) {
+            Ok(()) => {
+                app.current_path = Some(path.clone());
+                app.dirty = false;
+                app.pending_exit = false;
+                app.status = format!("Saved {}", format_path(&path));
+            }
+            Err(err) => {
+                let display = format_path(&path);
+                app.status = format!("Failed to save {}: {}", display, err);
+                app.dialog = Some(Dialog::FilePrompt {
+                    action,
+                    buffer,
+                    message,
+                });
+                app.pending_exit = false;
+                return;
+            }
+        },
+    }
+}
+
+fn perform_pending_action(app: &mut App, action: PendingAction) {
+    match action {
+        PendingAction::New => {
+            perform_new(app);
+        }
+        PendingAction::Open(path) => match load_poem(app, path.clone()) {
+            Ok(()) => {}
+            Err(err) => {
+                let display = format_path(&path);
+                app.status = format!("Failed to open {}: {}", display, err);
+                app.dialog = Some(Dialog::FilePrompt {
+                    action: FilePromptAction::Open,
+                    buffer: display,
+                    message: "Enter a file path to open (press Enter to confirm or Esc to cancel)."
+                        .to_string(),
+                });
+                app.pending_exit = false;
+            }
+        },
+    }
+}
+
+fn load_poem(app: &mut App, path: PathBuf) -> io::Result<()> {
+    let contents = fs::read_to_string(&path)?;
+    let lines: Vec<String> = contents
+        .lines()
+        .map(|line| line.trim_end_matches('\r').to_string())
+        .collect();
+
+    app.poem.lines = lines;
+    app.poem.scheme = None;
+    app.meter = app
+        .poem
+        .lines
+        .iter()
+        .map(|line| count_syllables(line))
+        .collect();
+    app.suggestions.clear();
+    if let Some(last_line) = app.poem.lines.last() {
+        let last_word = extract_last_word(last_line);
+        if !last_word.is_empty() {
+            let _ = app.tx.send(Task::FetchRhymes(last_word));
+        }
+    }
+    app.stanza_preview.clear();
+    app.input.clear();
+    app.current_path = Some(path.clone());
+    app.dirty = false;
+    app.pending_exit = false;
+    app.status = format!("Opened {}", format_path(&path));
+    Ok(())
+}
+
+fn write_poem_to_path(poem: &Poem, path: &Path) -> io::Result<()> {
+    let content = if poem.lines.is_empty() {
+        String::new()
+    } else {
+        let mut content = poem.lines.join("\n");
+        content.push('\n');
+        content
+    };
+    fs::write(path, content)
+}
+
+fn format_path(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().to_string()
+}
+
+// ---------------------------------------------------------------------
+// 10. Rhyme engine
 // ---------------------------------------------------------------------
 async fn fetch_rhymes(word: &str) -> Vec<String> {
     let lower = word.to_lowercase();
@@ -422,7 +804,7 @@ async fn fetch_rhymes(word: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------
-// 10. Syllable counter
+// 11. Syllable counter
 // ---------------------------------------------------------------------
 fn count_syllables(line: &str) -> usize {
     let re = Regex::new(r"[aeiouy]+").unwrap();
@@ -439,7 +821,7 @@ fn count_syllables(line: &str) -> usize {
 }
 
 // ---------------------------------------------------------------------
-// 11. Helpers
+// 12. Helpers
 // ---------------------------------------------------------------------
 fn extract_last_word(line: &str) -> String {
     line.split_whitespace()
@@ -472,6 +854,7 @@ fn generate_local_stanza(last_line: Option<String>, line_count: usize) -> Vec<St
     }
     out
 }
+
 fn lookup_local_rhymes(word: &str) -> Vec<String> {
     let lower = word.to_lowercase();
     let Some(target_phoneme) = CMU_RAW.get(lower.as_str()) else {
@@ -492,7 +875,9 @@ fn lookup_local_rhymes(word: &str) -> Vec<String> {
     locals
 }
 
-// AI placeholder
+// ---------------------------------------------------------------------
+// 13. AI placeholder
+// ---------------------------------------------------------------------
 async fn fetch_ai_stanza(_prompt: &str) -> Vec<String> {
     vec![
         "AI line 1".to_string(),
@@ -502,9 +887,9 @@ async fn fetch_ai_stanza(_prompt: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------
-// 12. Persistence
+// 14. Persistence
 // ---------------------------------------------------------------------
-fn save_poem(poem: &Poem) -> io::Result<()> {
+fn save_history(poem: &Poem) -> io::Result<()> {
     let history_dir = match home_dir() {
         Some(dir) => dir.join(".rhymed"),
         None => return Ok(()),

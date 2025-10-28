@@ -57,13 +57,20 @@ static SCHEMES: Lazy<HashMap<&'static str, (&'static str, usize)>> = Lazy::new(|
     map.entries().map(|(&k, &v)| (k, v)).collect()
 });
 
+static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .user_agent("bars/0.1.0")
+        .build()
+        .expect("failed to build HTTP client")
+});
+
 // ---------------------------------------------------------------------
 // 3. Datamuse model
 // ---------------------------------------------------------------------
 #[derive(Deserialize)]
 struct DatamuseWord {
     word: String,
-    score: u32,
 }
 
 // ---------------------------------------------------------------------
@@ -77,7 +84,6 @@ struct Poem {
 
 struct App {
     input: String,
-    command: String,
     poem: Poem,
     suggestions: Vec<String>,
     stanza_preview: Vec<String>,
@@ -93,7 +99,6 @@ impl Default for App {
         let (tx, _) = mpsc::unbounded_channel();
         Self {
             input: String::new(),
-            command: String::new(),
             poem: Poem::default(),
             suggestions: Vec::new(),
             stanza_preview: Vec::new(),
@@ -305,19 +310,11 @@ fn ui(f: &mut ratatui::Frame, app: &App) {
 // 8. Input handling
 // ---------------------------------------------------------------------
 fn handle_char(c: char, app: &mut App) {
-    if app.input.starts_with('/') {
-        app.command.push(c);
-    } else {
-        app.input.push(c);
-    }
+    app.input.push(c);
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.input.starts_with('/') {
-        app.command.pop();
-    } else {
-        app.input.pop();
-    }
+    app.input.pop();
 }
 
 async fn handle_enter(app: &mut App) {
@@ -337,33 +334,52 @@ async fn handle_enter(app: &mut App) {
     let last_word = extract_last_word(&app.input);
     let _ = app.tx.send(Task::FetchRhymes(last_word));
     app.input.clear();
-    save_poem(&app.poem);
+    if let Err(err) = save_poem(&app.poem) {
+        app.status = format!("Could not save poem: {}", err);
+    }
 }
 
 async fn execute_command(app: &mut App) {
-    let cmd = app.input.trim_start_matches('/').to_lowercase();
+    let raw = app.input.trim_start_matches('/').trim().to_string();
+    if raw.is_empty() {
+        app.status = "Type a command after '/'.".to_string();
+        app.input.clear();
+        return;
+    }
+
+    let mut parts = raw.splitn(2, ' ');
+    let keyword = parts.next().unwrap_or_default().to_lowercase();
+    let rest = parts.next().map(str::trim).unwrap_or("");
     app.input.clear();
 
     // /stanza <scheme>
-    if let Some((_, rest)) = cmd.split_once(' ') {
-        if cmd.starts_with("stanza ") {
-            if let Some((_, lines)) = SCHEMES.get(rest) {
-                let _ = app.tx.send(Task::SuggestStanza(*lines));
-                app.status = format!("Generating {} line stanza...", lines);
-                return;
-            }
-        } else if cmd.starts_with("beat ") {
-            if let Ok(bpm) = rest.parse::<u64>() {
+    if keyword == "stanza" {
+        if let Some((label, lines)) = SCHEMES.get(rest) {
+            let _ = app.tx.send(Task::SuggestStanza(*lines));
+            app.status = format!("Generating stanza using {}...", label);
+            app.poem.scheme = Some(rest.to_string());
+            return;
+        } else {
+            app.status = format!("Unknown stanza scheme: {}", rest);
+            return;
+        }
+    } else if keyword == "beat" {
+        match rest.parse::<u64>() {
+            Ok(bpm) => {
                 app.bpm = Some(bpm);
                 app.status = format!("Metronome set to {} BPM", bpm);
-                app.audio.play("beep");
+                let _ = app.audio.play("beep");
+                return;
+            }
+            Err(_) => {
+                app.status = "Provide a numeric BPM value.".to_string();
                 return;
             }
         }
     }
 
     // Simple commands
-    match cmd.as_str() {
+    match keyword.as_str() {
         "suggest" => {
             let prompt = app.poem.lines.join(" ");
             let _ = app.tx.send(Task::ApiStanzaProposal(prompt));
@@ -372,11 +388,15 @@ async fn execute_command(app: &mut App) {
         "meter" => {
             app.status = "Meter refreshed.".to_string();
         }
-        _ if cmd.starts_with("rhyme ") => {
-            let word = cmd.strip_prefix("rhyme ").unwrap().to_string();
-            let _ = app.tx.send(Task::FetchRhymes(word));
+        "rhyme" => {
+            if rest.is_empty() {
+                app.status = "Usage: /rhyme <word>".to_string();
+            } else {
+                let _ = app.tx.send(Task::FetchRhymes(rest.to_string()));
+                app.status = format!("Looking for rhymes with '{}'", rest);
+            }
         }
-        _ => app.status = format!("Unknown command: {}", cmd),
+        _ => app.status = format!("Unknown command: {}", raw),
     }
 }
 
@@ -385,24 +405,14 @@ async fn execute_command(app: &mut App) {
 // ---------------------------------------------------------------------
 async fn fetch_rhymes(word: &str) -> Vec<String> {
     let lower = word.to_lowercase();
-
-    // Local perfect rhyme
-    if let Some(phon) = CMU_RAW.get(lower.as_str()) {
-        let mut locals: Vec<String> = CMU_RAW
-            .iter()
-            .filter(|&(_, p)| p == phon)
-            .map(|(w, _)| w.to_string())
-            .collect();
-        if !locals.is_empty() {
-            locals.sort();
-            return locals;
-        }
+    let locals = lookup_local_rhymes(&lower);
+    if !locals.is_empty() {
+        return locals;
     }
 
     // Datamuse fallback
-    let client = reqwest::Client::new();
     let url = format!("https://api.datamuse.com/words?rel_rhy={}&max=10", word);
-    match client.get(&url).send().await {
+    match HTTP_CLIENT.get(&url).send().await {
         Ok(resp) => match resp.json::<Vec<DatamuseWord>>().await {
             Ok(words) => words.into_iter().map(|w| w.word).collect(),
             Err(_) => vec!["(API error)".to_string()],
@@ -444,15 +454,16 @@ fn generate_local_stanza(last_line: Option<String>, line_count: usize) -> Vec<St
     let mut out = Vec::with_capacity(line_count);
     if let Some(line) = last_line {
         let word = extract_last_word(&line);
-        let rhymes = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(fetch_rhymes(&word))
-        });
-        for i in 0..line_count {
-            let rhyme = rhymes
-                .get(i % rhymes.len())
-                .cloned()
-                .unwrap_or_else(|| "...".to_string());
-            out.push(format!("Line {}: <your words> {}", i + 1, rhyme));
+        let rhymes = lookup_local_rhymes(&word);
+        if rhymes.is_empty() {
+            for i in 0..line_count {
+                out.push(format!("Line {}: <add a fresh rhyme>", i + 1));
+            }
+        } else {
+            for i in 0..line_count {
+                let rhyme = rhymes[i % rhymes.len()].clone();
+                out.push(format!("Line {}: <your words> {}", i + 1, rhyme));
+            }
         }
     } else {
         for i in 0..line_count {
@@ -460,6 +471,25 @@ fn generate_local_stanza(last_line: Option<String>, line_count: usize) -> Vec<St
         }
     }
     out
+}
+fn lookup_local_rhymes(word: &str) -> Vec<String> {
+    let lower = word.to_lowercase();
+    let Some(target_phoneme) = CMU_RAW.get(lower.as_str()) else {
+        return Vec::new();
+    };
+
+    let mut locals: Vec<String> = CMU_RAW
+        .iter()
+        .filter_map(|(candidate, phoneme)| {
+            if phoneme == target_phoneme {
+                Some(candidate.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    locals.sort();
+    locals
 }
 
 // AI placeholder
@@ -474,15 +504,20 @@ async fn fetch_ai_stanza(_prompt: &str) -> Vec<String> {
 // ---------------------------------------------------------------------
 // 12. Persistence
 // ---------------------------------------------------------------------
-fn save_poem(poem: &Poem) {
-    let path = home_dir().unwrap().join(".rhymed").join("history.json");
-    let _ = fs::create_dir_all(path.parent().unwrap());
-    if let Ok(file) = OpenOptions::new()
+fn save_poem(poem: &Poem) -> io::Result<()> {
+    let history_dir = match home_dir() {
+        Some(dir) => dir.join(".rhymed"),
+        None => return Ok(()),
+    };
+    fs::create_dir_all(&history_dir)?;
+
+    let path = history_dir.join("history.json");
+    let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&path)
-    {
-        let _ = serde_json::to_writer(file, &poem.lines);
-    }
+        .open(&path)?;
+    serde_json::to_writer(file, &poem.lines)
+        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    Ok(())
 }

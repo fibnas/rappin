@@ -40,3 +40,4 @@ tests/tmp/
 *.pdb
 
 Cargo.lock
+Cargo.lock
